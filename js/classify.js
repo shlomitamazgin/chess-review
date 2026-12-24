@@ -75,22 +75,50 @@ export function isSacrifice(fenAfter, move) {
   return exchangeGain(c, move.to) - (move.captured ? VALUE[move.captured] : 0) >= 2
 }
 
+/** Moves until `color` mates, 0 when it is already mate, null when no mate is in sight. */
+export function mateFor(line, color) {
+  if (line.over) return line.win === (color === 'w' ? 100 : 0) ? 0 : null
+  return line.mate != null && line.mate > 0 === (color === 'w') ? Math.abs(line.mate) : null
+}
+/**
+ * Win chances cannot tell a mate in 2 from a mate in 5, so forced mates are compared by length.
+ * Returns {kind: slower|missed|sooner, was, now}, or null when the move kept the shortest mate.
+ */
+export function mateChange(before, after, me) {
+  const them = me === 'w' ? 'b' : 'w'
+  const was = mateFor(before, me), now = mateFor(after, me)
+  if (was != null) {
+    if (now == null) return { kind: 'missed', was }
+    return now > was - 1 ? { kind: 'slower', was, now } : null
+  }
+  const theirs = mateFor(before, them), left = mateFor(after, them)
+  return theirs != null && left != null && left < theirs ? { kind: 'sooner', was: theirs, now: left } : null
+}
+/** True when the played move is worth as much as the engine's own choice. */
+function asGood(best, after, me) {
+  const sign = me === 'w' ? 1 : -1
+  if (best.cp != null && after.cp != null) return (after.cp - best.cp) * sign >= -5
+  return Math.abs(winFor(best, me) - winFor(after, me)) < 0.01
+}
+
 export function classify({ before, after, move, prevMove, prevDrop, inBook, legalMoves, sacrifice }) {
   const best = before[0], second = before[1], me = move.color
   const wBest = winFor(best, me)
   const isBest = best.pv?.[0] === move.uci
   const drop = isBest ? 0 : Math.max(0, wBest - winFor(after[0], me))
   const wAfter = winFor(after[0], me)
+  const mate = isBest ? null : mateChange(best, after[0], me)
   let cls
   if (inBook) cls = 'book'
   else if (legalMoves === 1) cls = 'forced'
+  else if (mate && drop < 10) cls = mate.kind === 'missed' && mate.was <= 5 ? 'miss' : 'good'
   else if (drop < 2) {
     const wSecond = second ? winFor(second, me) : wBest
     // Taking the piece that just moved is the obvious reply, not a find.
     const obvious = move.captured && prevMove?.to === move.to
     if (sacrifice() && wAfter >= 50 && wSecond < 90) cls = 'brilliant'
     else if (isBest && wBest - wSecond >= 10 && wSecond < 90 && wAfter >= 40 && !obvious) cls = 'great'
-    else cls = isBest || drop < 0.01 ? 'best' : 'excellent'
+    else cls = isBest || asGood(best, after[0], me) ? 'best' : 'excellent'
   } else if (drop < 5) cls = 'good'
   else if (drop < 10) cls = 'inaccuracy'
   // The opponent just erred and the chance was let go, without ending up worse than before it.

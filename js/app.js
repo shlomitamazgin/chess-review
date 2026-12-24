@@ -1,7 +1,7 @@
 import { Chess } from '../vendor/chess.js'
-import { CLASSES, ERRORS, fromUci, parseGame, toUci, winFor, winWhite, VALUE } from './classify.js'
-import { LABEL, TAG_LABEL, evalText, ltr, pretty, sanLine } from './explain.js'
-import { DEPTH, Engine, REVIEW_VERSION, ReviewQueue } from './engine.js'
+import { CLASSES, ERRORS, fromUci, mateChange, parseGame, terminalLine, toUci, winFor, winWhite, VALUE } from './classify.js'
+import { LABEL, TAG_LABEL, evalText, explain, ltr, pretty, sanLine } from './explain.js'
+import { REVIEW_VERSION, ReviewQueue, buildReview } from './engine.js'
 import { REASON, fetchGames, fetchRecent, loadGames, loadReviews, saveGames, saveReview, settings } from './data.js'
 import { ReviewBoard } from './board.js'
 import { loadStrong, onMobileData, removeStrong, strong } from './strong.js'
@@ -163,7 +163,6 @@ function report(g) {
   }
 }
 
-let helper
 function moves(g, startPly, startRetry) {
   let r = S.reviews.get(g.uuid)
   const game = parseGame(g.pgn), n = game.moves.length
@@ -202,7 +201,7 @@ function moves(g, startPly, startRetry) {
     heard = ply
     const latest = S.reviews.get(g.uuid)
     if (latest !== r) { r = latest; paint() }
-    token++; mode = 'game'; board.input(null)
+    token++; mode = 'game'; board.input(null); queue.resume()
     const m = game.moves[ply - 1], v = r.moves[ply - 1], ev = r.evals[ply][0], best = ply ? r.evals[ply - 1][0].pv?.[0] : null
     const wrong = m && best && best !== m.uci && ['good', ...ERRORS].includes(v.cls)
     board.set(game.fens[ply], { animate, last: m && [m.from, m.to], cls: v?.cls, color: COLOR[v?.cls], glyph: GLYPH[v?.cls], arrow: wrong ? best : null })
@@ -217,7 +216,8 @@ function moves(g, startPly, startRetry) {
     const a = []
     if (wrong && ERRORS.includes(v.cls) && m.color === g.color) a.push({ label: 'ניסיון חוזר', go: true, run: retry })
     if (wrong) a.push({ label: 'ההמשך הטוב', run: () => playLine(ply - 1, r.evals[ply - 1][0].pv) })
-    if (ev.pv?.length && !ev.over && a.length < 2) a.push({ label: 'מה הלאה לפי המנוע', run: () => playLine(ply, ev.pv) })
+    if (wrong) a.push({ label: 'תשובות היריב', run: () => explore(game.fens[ply - 1], m.color, null, r.evals[ply - 1]) })
+    else if (ev.pv?.length && !ev.over) a.push({ label: 'ההמשך הצפוי', run: () => playLine(ply, ev.pv) }, ...(m ? [{ label: 'מה אם…', run: () => explore(game.fens[ply], m.color, [m.from, m.to]) }] : []))
     actions(a)
     $('.gwrap').innerHTML = graph(r, ply)
     $('.strip .on')?.classList.remove('on')
@@ -241,7 +241,87 @@ function moves(g, startPly, startRetry) {
     board.set(s.fen, { animate: true, last: s.m && [s.m.from, s.m.to], color: '#81b64c' })
     bar(winWhite(r.evals[from][0]))
     coach(`<span>המשך המנוע</span><span class="ev ltr">${evalText(r.evals[from][0])}</span>`, ltr(steps.slice(1).map((x, k) => k + 1 === i ? `<b style="background:#d8ebc4;border-radius:4px;padding:0 3px">${pretty(x.m.san)}</b>` : pretty(x.m.san)).join(' ')))
-    actions([{ label: 'חזרה למשחק', go: true, run: () => show() }])
+    const side = steps[0].fen.split(' ')[1]
+    actions([{ label: 'חזרה למשחק', go: true, run: () => show() }, ...(s.m && !terminalLine(new Chess(s.fen)) ? [{ label: 'תשובות היריב', run: () => explore(s.fen, side, [s.m.from, s.m.to]) }] : [])])
+  }
+
+  /**
+   * "What if": the person plays the other side's moves and the engine answers each one for `side`.
+   * Every node is a position waiting for the person's move; earlier ones stay reachable with the arrows.
+   */
+  let ex = null
+  async function explore(fen, side, last, known) {
+    const my = ++token
+    mode = 'explore'; heard = null; board.input(null)
+    ex = { side, nodes: [], i: -1 }
+    if (fen.split(' ')[1] !== side) return waitFor({ fen, last }, my)
+    board.set(fen, { last, color: '#81b64c' })
+    coach('<span>תשובות היריב</span>', 'המנוע בוחר מהלך…'); actions([{ label: 'חזרה למשחק', go: true, run: () => show() }])
+    await reply(fen, null, my, known)
+  }
+  const sideName = c => c === 'w' ? 'הלבן' : 'השחור'
+  const failed = my => { if (my === token) { coach('<span>תשובות היריב</span>', 'המנוע לא הצליח לענות. אפשר לנסות שוב.'); actions([{ label: 'חזרה למשחק', go: true, run: () => show() }]) } }
+
+  /** The engine's answer in `fen`; `theirs` is the move the person just made, with the node it came from. */
+  async function reply(fen, theirs, my, known) {
+    try {
+      const since = Date.now(), lines = known || await queue.think(fen, 1) // the review's own choice, when it made one
+      if (my !== token || !lines) return
+      const best = lines[0], m = new Chess(fen).move(fromUci(best.pv[0]))
+      await new Promise(r => setTimeout(r, Math.max(0, 450 - (Date.now() - since))))
+      if (my !== token) return
+      play(soundFor(m.san))
+      let judged = ''
+      if (theirs?.node.lines) {
+        const them = m.color === 'w' ? 'b' : 'w', was = theirs.node.lines[0]
+        const lost = winFor(was, them) - winFor(best, them), quicker = mateChange(was, best, them)?.kind === 'sooner'
+        judged = theirs.node.lines[0].pv[0] === theirs.uci ? 'זו התשובה החזקה ביותר. ' : lost >= 10 ? `זו טעות של ${sideName(them)}. ` : lost >= 5 || quicker ? 'הייתה תשובה טובה יותר. ' : 'תשובה סבירה. '
+      }
+      const after = { ...best, pv: best.pv.slice(1), ...(best.mate != null ? { mate: best.mate - Math.sign(best.mate) } : {}) }
+      const over = terminalLine(new Chess(m.after))
+      const why = explain({ fen, fenAfter: m.after, before: lines, after: [over || after], move: { ...m, uci: best.pv[0] }, cls: 'best', prevMove: theirs && { to: theirs.uci.slice(2, 4), captured: theirs.captured } }).text
+      const dull = why.startsWith('זה המהלך שגם')
+      const next = sanLine(m.after, after.pv, 4).map(pretty).join(' ')
+      ex.nodes.splice(ex.i + 1)
+      waitFor({ fen: m.after, last: [m.from, m.to], ev: over || best, text: `${theirs ? `על ${pretty(theirs.san)} עונים ` : ''}<b>${pretty(m.san)}</b>. ${theirs ? '' : `עכשיו אפשר לשחק בשביל ${sideName(m.color === 'w' ? 'b' : 'w')}, על הלוח או בכפתורים, ולראות איך עונים. `}${judged}${dull ? '' : esc(why) + ' '}${next ? `המשך צפוי: ${ltr(next)}` : ''}` }, my)
+    } catch (e) { console.warn(e); failed(my) }
+  }
+
+  async function waitFor(node, my) {
+    ex.nodes.push(node); ex.i = ex.nodes.length - 1
+    return render(node, my)
+  }
+  async function render(node, my) {
+    const them = ex.side === 'w' ? 'b' : 'w', over = terminalLine(new Chess(node.fen))
+    board.set(node.fen, { animate: true, last: node.last, color: '#81b64c' })
+    const draw = () => {
+      const ev = over || node.lines?.[0] || node.ev
+      if (ev) bar(winWhite(ev))
+      const intro = over ? '' : node.text ? '' : `אפשר לשחק עכשיו כל מהלך של ${sideName(them)}, והמנוע יראה איך עונים. `
+      coach(`<span>${over ? 'סוף' : `תור ${sideName(them)}: מה הוא משחק?`}</span>${ev ? `<span class="ev ltr">${evalText(ev)}</span>` : ''}`, intro + (node.text || ''))
+      actions([{ label: 'סיום', go: true, run: () => show() }, ...(node.lines || []).map(l => ({ label: pretty(sanLine(node.fen, l.pv, 1)[0]), run: () => mine(new Chess(node.fen).move(fromUci(l.pv[0]))) }))])
+    }
+    // The person may move at once; the likely answers appear as buttons when they are ready.
+    const mine = m => {
+      const now = ++token
+      board.input(null); play(soundFor(m.san))
+      board.set(m.after, { last: [m.from, m.to], color: '#b3afa9' })
+      const end = terminalLine(new Chess(m.after))
+      ex.nodes.splice(ex.i + 1)
+      if (end) { bar(winWhite(end)); coach(`<span>${pretty(m.san)}</span>`, end.win === 50 ? 'תיקו.' : 'מט. המהלך הזה מנצח עבור היריב.'); actions([{ label: 'חזרה למשחק', go: true, run: () => show() }]); return }
+      coach(`<span>${pretty(m.san)}</span>`, 'חושב על תשובה…')
+      actions([{ label: 'חזרה למשחק', go: true, run: () => show() }])
+      reply(m.after, { san: m.san, uci: toUci(m), captured: m.captured, node }, now)
+    }
+    draw()
+    if (over) return
+    board.input(them, node.fen, mine)
+    if (node.lines) return
+    try {
+      const lines = await queue.think(node.fen, 3, 1000)
+      if (lines) node.lines = lines
+      if (my === token && lines) draw()
+    } catch (e) { console.warn(e) }
   }
 
   function retry() {
@@ -261,22 +341,29 @@ function moves(g, startPly, startRetry) {
         setTimeout(() => play('right'), 160)
         board.set(m.after, { last: [m.from, m.to], cls: exact ? 'best' : 'good', color: COLOR.best, glyph: exact ? '★' : '✓' })
         coach(`${badge(exact ? 'best' : 'good')}<span>${pretty(m.san)}</span>`, exact ? 'בדיוק! זה המהלך הטוב ביותר.' : `מהלך טוב. המנוע מעדיף במעט את ${pretty(sanLine(fen, [best])[0])}.`)
-        actions([{ label: 'חזרה למשחק', go: true, run: () => show() }, { label: 'ההמשך הטוב', run: () => playLine(ply - 1, before.pv) }])
+        actions([{ label: 'חזרה למשחק', go: true, run: () => show() }, { label: 'ההמשך הטוב', run: () => playLine(ply - 1, before.pv) }, ...(terminalLine(new Chess(m.after)) ? [] : [{ label: 'תשובות היריב', run: () => explore(m.after, me, [m.from, m.to]) }])])
       }
       if (uci === best) return good(true)
       if (uci === game.moves[ply - 1].uci) return play('wrong'), ask('זה המהלך ששוחק במשחק. כדאי לחפש מהלך אחר.')
       board.set(m.after, { last: [m.from, m.to], color: '#b3afa9' }); coach(`<span>${pretty(m.san)}</span>`, 'בודק את המהלך…'); actions([])
       try {
-        helper ??= new Engine()
-        const [ev] = await helper.analyse(m.after, DEPTH.fast, 1)
-        if (my !== token) return
+        const [ev] = await queue.think(m.after, 1, 1500) || []
+        if (my !== token || !ev) return
+        const mate = mateChange(before, ev, me)
+        if (mate?.kind === 'slower') return play('wrong'), ask(`${pretty(m.san)} עדיין מנצח, אבל יש מט מהיר יותר: מט ב-${mate.was}.`)
+        if (mate?.kind === 'missed') return play('wrong'), ask(`${pretty(m.san)} מפספס מט ב-${mate.was}. אפשר לנסות שוב.`)
         winFor(before, me) - winFor(ev, me) < 5 ? good(false) : (play('wrong'), ask(`${pretty(m.san)} עדיין לא מספיק טוב (${ltr(evalText(ev))}). אפשר לנסות שוב.`))
-      } catch { helper = null; if (my === token) ask('הבדיקה נכשלה. אפשר לנסות שוב.') }
+      } catch { if (my === token) ask('הבדיקה נכשלה. אפשר לנסות שוב.') }
     }
     ask(`במשחק שוחק ${pretty(game.moves[ply - 1].san)}. אפשר לגרור כלי או להקיש עליו.`)
   }
 
   const step = d => {
+    if (mode === 'explore') {
+      const node = ex.nodes[ex.i + d]
+      if (node) { ex.i += d; play('move'); render(node, ++token) }
+      return
+    }
     if (mode === 'line') { const i = line.i + d; if (i >= 0 && i < line.steps.length) { line.i = i; showLine() } return }
     const p = Math.min(n, Math.max(0, ply + d)); if (p !== ply || mode !== 'game') { ply = p; show() }
   }
@@ -284,7 +371,7 @@ function moves(g, startPly, startRetry) {
     prev: () => step(-1), next: () => step(1), first: () => { ply = 0; show() },
     key: () => { for (let i = ply + 1; i <= n; i++) if (isKey(i)) { ply = i; return show() } toast('אין עוד רגעים מכריעים במשחק') },
     report: () => { location.hash = `#/g/${g.uuid}` },
-    flip: async () => { flipped = !flipped; await board.flip(flipped); mode === 'line' ? (showLine(), players()) : show(false) },
+    flip: async () => { flipped = !flipped; await board.flip(flipped); players(); mode === 'line' ? showLine() : mode === 'explore' && ex.nodes[ex.i] ? render(ex.nodes[ex.i], ++token) : show(false) },
   }
   app.querySelectorAll('[data-a]').forEach(b => b.onclick = act[b.dataset.a])
   $('.strip').onclick = e => { const b = e.target.closest('[data-ply]'); if (b) { ply = +b.dataset.ply; show() } }
@@ -294,7 +381,7 @@ function moves(g, startPly, startRetry) {
   show(false)
   if (startRetry && ERRORS.includes(r.moves[ply - 1]?.cls)) retry()
   if (needsWork(g.uuid)) queue.prioritise(g)
-  return { refresh: () => { if (mode === 'game' && S.reviews.get(g.uuid) !== r) show(false) }, close: () => { token++; removeEventListener('keydown', keys); board.destroy() } }
+  return { refresh: () => { if (mode === 'game' && S.reviews.get(g.uuid) !== r) show(false) }, close: () => { token++; queue.resume(); removeEventListener('keydown', keys); board.destroy() } }
 }
 
 function trends() {
@@ -368,9 +455,24 @@ function route() {
   else view = page === 'trends' ? trends() : page === 'settings' ? options() : list()
 }
 
+/** Applies the current rules to reviews saved by an earlier version, from their stored engine lines. */
+async function upgradeReviews(book) {
+  const old = S.games.filter(g => S.reviews.get(g.uuid)?.version < REVIEW_VERSION)
+  if (!old.length) return
+  app.innerHTML = '<p class="pad dim">מעדכן את הסקירות השמורות…</p>'
+  for (const g of old) {
+    await new Promise(r => setTimeout(r))
+    const r = S.reviews.get(g.uuid)
+    try {
+      const fresh = { ...r, ...buildReview(parseGame(g.pgn), r.evals, book) }
+      S.reviews.set(g.uuid, fresh); await saveReview(g.uuid, fresh)
+    } catch (e) { console.warn('review will be redone', e); S.reviews.delete(g.uuid) }
+  }
+}
+
 async function start() {
   const [book, reviews] = await Promise.all([fetch('data/book.json').then(r => r.json()), loadReviews()])
-  for (const [k, v] of reviews) if (v.version === REVIEW_VERSION) S.reviews.set(k, v)
+  for (const [k, v] of reviews) if (v.version >= 3 && v.evals) S.reviews.set(k, v)
   queue = new ReviewQueue({ book, depth: () => settings.get('depth', 'normal'), get: id => S.reviews.get(id), save: async (id, r) => { S.reviews.set(id, r); await saveReview(id, r) } })
   queue.addEventListener('progress', e => view?.progress?.(e.detail.uuid))
   for (const t of ['done', 'failed']) queue.addEventListener(t, () => view?.refresh?.())
@@ -379,6 +481,7 @@ async function start() {
   addEventListener('hashchange', route)
   // Browsers allow audio only after a touch.
   addEventListener('pointerdown', unlock, { passive: true })
+  await upgradeReviews(book)
   route()
   queue.addEventListener('engine', engineChanged)
   checkNew().then(() => S.user && sync(true)).finally(() => loadStrong(engineChanged))

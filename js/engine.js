@@ -7,7 +7,16 @@ const ENGINE_URL = 'vendor/stockfish/stockfish-19-lite-single.js'
 export const DEPTH = { fast: 12, normal: 15, deep: 18 }
 // The first pass gives a readable review within seconds; the full pass then replaces it.
 const QUICK = 10
-export const REVIEW_VERSION = 3
+export const REVIEW_VERSION = 4
+
+/** Turns engine lines into the stored review. Needs no engine, so rule changes also reach older reviews. */
+export function buildReview(parsed, evals, book) {
+  const review = reviewGame(parsed, evals, book)
+  review.moves.forEach((m, i) => Object.assign(m, { san: parsed.moves[i].san, clock: parsed.moves[i].clock }, explain({
+    fen: parsed.fens[i], fenAfter: parsed.fens[i + 1], before: evals[i], after: evals[i + 1], move: parsed.moves[i], cls: m.cls, opening: m.opening, prevMove: parsed.moves[i - 1],
+  })))
+  return { version: REVIEW_VERSION, evals, ...review }
+}
 
 /** One Stockfish worker. analyse() calls must not overlap. */
 export class Engine {
@@ -23,7 +32,7 @@ export class Engine {
     this.worker.postMessage('uci')
   }
 
-  async analyse(fen, depth, multipv = 2) {
+  async analyse(fen, depth, multipv = 2, movetime = 6000) {
     const over = terminalLine(new Chess(fen))
     if (over) return [over]
     await this.ready
@@ -41,7 +50,7 @@ export class Engine {
       }
       this.worker.postMessage(`setoption name MultiPV value ${multipv}`)
       this.worker.postMessage(`position fen ${fen}`)
-      this.worker.postMessage(`go depth ${depth} movetime 6000`)
+      this.worker.postMessage(`go depth ${depth} movetime ${movetime}`)
     })
   }
   stop() { this.worker.postMessage('stop') }
@@ -78,6 +87,31 @@ export class ReviewQueue extends EventTarget {
   }
   dropStrong() { this.strong?.forEach(e => e.quit()); this.strong = null; this.strongUp = false }
   stopAll() { for (const e of [...this.engines || [], ...this.strong || []]) e.stop() }
+  /** Pauses the reviews so a position on screen gets the engine to itself; resume() lets them go on. */
+  async pause() {
+    if (!this.held) {
+      this.held = new Promise(r => { this.resume = () => { this.held = null; this.resume = () => {}; r() } })
+      if (this.current) { this.queue.unshift(this.current); this.interrupted = true; this.stopAll() }
+    }
+    while (this.reviewing) await new Promise(r => setTimeout(r, 15))
+  }
+  resume() {}
+  /** Answers one position with the strongest engine that is up. A newer question cuts the older one short. */
+  async think(fen, multipv = 1, movetime = 1200) {
+    const mine = this.asked = Symbol()
+    await this.pause()
+    if (this.thinking) { this.stopAll(); await this.thinking.catch(() => {}) }
+    if (this.asked !== mine) return null
+    const run = async () => {
+      if (this.strongUp) {
+        try { return await this.strong[0].analyse(fen, 22, multipv, movetime) }
+        catch (e) { console.warn('full engine failed', e); this.dropStrong(); giveUp(); this.emit('engine') }
+      }
+      return this.warm()[0].analyse(fen, 20, multipv, movetime)
+    }
+    const job = this.thinking = run()
+    try { return await job } finally { if (this.thinking === job) this.thinking = null }
+  }
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })) }
   add(games) {
     for (const g of games) if (!this.has(g.uuid) && !this.failed.has(g.uuid)) this.queue.push(g)
@@ -105,10 +139,12 @@ export class ReviewQueue extends EventTarget {
     if (this.running) return
     this.running = true
     while (this.queue.length) {
+      if (this.held) { await this.held; continue }
       const game = this.current = this.take()
       this.interrupted = false
+      this.reviewing = true
       try {
-        const review = await this.review(game)
+        const review = await this.review(game).finally(() => { this.reviewing = false })
         if (review) { await this.save(game.uuid, review); this.partial.delete(game.uuid); this.queue = this.queue.filter(g => g.uuid !== game.uuid); if (review.quick) this.queue.unshift(game); this.emit('done', { uuid: game.uuid }) }
       } catch (err) {
         console.error('review failed', game.uuid, err)
@@ -151,10 +187,6 @@ export class ReviewQueue extends EventTarget {
     const bad = jobs.find(j => j.status === 'rejected')
     if (bad) throw bad.reason
     if (p.evals.some(e => !e)) return null
-    const review = reviewGame(parsed, p.evals, this.book)
-    review.moves.forEach((m, i) => Object.assign(m, { san: parsed.moves[i].san, clock: parsed.moves[i].clock }, explain({
-      fen: parsed.fens[i], fenAfter: parsed.fens[i + 1], before: p.evals[i], after: p.evals[i + 1], move: parsed.moves[i], cls: m.cls, opening: m.opening, prevMove: parsed.moves[i - 1],
-    })))
-    return { version: REVIEW_VERSION, quick, engine: full ? 'full' : 'lite', depth, evals: p.evals, ...review }
+    return { ...buildReview(parsed, p.evals, this.book), quick, engine: full ? 'full' : 'lite', depth }
   }
 }
