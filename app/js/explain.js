@@ -1,6 +1,6 @@
 // Turns engine lines into a short Hebrew explanation. Wording is gender neutral on purpose.
 import { Chess } from '../vendor/chess.js'
-import { VALUE, fromUci, winFor } from './classify.js'
+import { VALUE, fromUci, mateChange, winFor } from './classify.js'
 
 export const LABEL = {
   brilliant: 'מבריק', great: 'נהדר', best: 'הכי טוב', excellent: 'מצוין', good: 'טוב', book: 'מהלך ספר', forced: 'מהלך יחיד',
@@ -85,6 +85,11 @@ export function explain({ fen, fenAfter, before, after, move, cls, opening, prev
   if (cls === 'forced') return { text: 'זה המהלך החוקי היחיד בעמדה.' }
   if (cls === 'brilliant') return { text: 'הקרבת חומר שעובדת: גם אם היריב לוקח, העמדה נשארת טובה.' }
 
+  const mate = best.pv?.[0] === move.uci ? null : mateChange(best, reply, me)
+  if (mate?.kind === 'slower') return { text: `המהלך עדיין מנצח, אבל מאריך את הדרך: היה מט ב-${mate.was}, ועכשיו צריך עוד ${mate.now === 1 ? 'מהלך אחד' : `${mate.now} מהלכים`}.` }
+  if (mate?.kind === 'sooner') return { text: `המט נגד הצד הזה התקרב: היה אפשר להחזיק עד מט ב-${mate.was}, ועכשיו זה מט ב-${mate.now}.` }
+  if (mate?.kind === 'missed') return { tag: 'missedMate', text: `היה כאן מט ב-${mate.was}.` }
+
   const error = ['inaccuracy', 'miss', 'mistake', 'blunder'].includes(cls)
   const played = materialSwing(fen, [move.uci, ...(reply.pv || [])])
   const ideal = materialSwing(fen, best.pv || [])
@@ -99,8 +104,6 @@ export function explain({ fen, fenAfter, before, after, move, cls, opening, prev
   }
   if (reply.mate != null && reply.mate * sign < 0 && !(best.mate != null && best.mate * sign < 0))
     return { tag: 'allowedMate', text: `המהלך מאפשר ליריב מט ב-${Math.abs(reply.mate)}.` }
-  if (best.mate != null && best.mate * sign > 0 && !(reply.mate != null && reply.mate * sign > 0))
-    return { tag: 'missedMate', text: `היה כאן מט ב-${Math.abs(best.mate)}.` }
   const lost = biggest(played.captures, 'them')
   if (played.net <= -1 && ideal.net - played.net >= 2 && lost) {
     const first = sanLine(fenAfter, reply.pv, 1)[0]

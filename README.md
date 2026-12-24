@@ -14,7 +14,7 @@
 
 משחק חדש מזוהה בכל חזרה לאפליקציה ומקבל קודם סקירה מהירה (`QUICK`), שמוחלפת ברקע בניתוח המלא.
 
-אחרי שינוי בסיווג או בהסברים יש להעלות את `REVIEW_VERSION` ב-`app/js/engine.js`, כדי שמשחקים ינותחו מחדש.
+אחרי שינוי בסיווג או בהסברים יש להעלות את `REVIEW_VERSION` ב-`app/js/engine.js`. סקירות שמורות מחושבות מחדש מנתוני המנוע השמורים, בלי ניתוח חוזר.
 
 רכיבים: [Stockfish.js 19](https://github.com/nmrugg/stockfish.js) (GPL-3.0), chess.js (BSD-2-Clause), cm-chessboard (MIT). רישיונות המקור נמצאים ב-`app/vendor/`.
 הפרויקט אינו קשור ל-chess.com.

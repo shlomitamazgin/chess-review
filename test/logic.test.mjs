@@ -88,3 +88,21 @@ test('each kind of move picks its own sound', async () => {
   const want = { e4: 'move', Nxe5: 'capture', 'O-O': 'castle', 'Qxf7+': 'check', 'e8=Q': 'promote', 'Qh4#': 'end' }
   for (const [san, name] of Object.entries(want)) { assert.equal(soundFor(san), name); assert.ok(SOUNDS[name]) }
 })
+test('forced mates are judged by their length', () => {
+  const m2 = { mate: 2, pv: ['a1a8'] }, opts = { move: { uci: 'b1b2' } }
+  assert.equal(run([m2], [{ mate: 1, pv: [] }], opts), 'best')
+  assert.equal(run([m2], [{ mate: 2, pv: [] }], opts), 'good')
+  assert.equal(run([m2], [{ mate: 3, pv: [] }], opts), 'good')
+  assert.equal(run([m2], [cp(1200)], opts), 'miss')
+  assert.equal(run([{ mate: -2, pv: ['a8a1'] }], [{ mate: -2, pv: [] }], { move: { uci: 'b8b7', color: 'b' } }), 'good')
+  assert.equal(run([{ mate: -4, pv: ['a1a2'] }], [{ mate: -1, pv: [] }], opts), 'good')
+  assert.equal(run([{ mate: 1, pv: ['a1a8'] }], [{ over: true, win: 100 }], opts), 'best')
+})
+test('a clearly weaker winning move is not called best', () => {
+  assert.equal(run([cp(2600, 'a1a8')], [cp(1600)], { move: { uci: 'b1b2' } }), 'excellent')
+})
+test('slower mate is explained', () => {
+  const fen = '7k/8/8/8/8/8/R7/1R4K1 w - - 0 1', c = new Chess(fen), m = c.move('Rb3')
+  const r = explain({ fen, fenAfter: c.fen(), before: [{ mate: 2, pv: ['a2a7'] }], after: [{ mate: 2, pv: [] }], move: { ...m, uci: 'b1b3' }, cls: 'good' })
+  assert.match(r.text, /מט ב-2.*2 מהלכים/)
+})
