@@ -8,7 +8,7 @@ self.addEventListener('fetch', e => {
     const cache = await caches.open(CACHE)
     // The engine is large and its file name carries the version.
     if (e.request.url.includes('/vendor/stockfish/')) { const hit = await cache.match(e.request); if (hit) return hit }
-    try { const r = await fetch(e.request); if (r.ok) e.waitUntil(cache.put(e.request, r.clone())); return r }
+    try { const r = await fetch(e.request, { cache: 'no-cache' }); if (r.ok) e.waitUntil(cache.put(e.request, r.clone())); return r }
     catch (err) { const hit = await cache.match(e.request, { ignoreSearch: true }); if (hit) return hit; throw err }
   })())
 })
