@@ -4,6 +4,7 @@ import { LABEL, TAG_LABEL, evalText, ltr, pretty, sanLine } from './explain.js'
 import { DEPTH, Engine, REVIEW_VERSION, ReviewQueue } from './engine.js'
 import { REASON, fetchGames, fetchRecent, loadGames, loadReviews, saveGames, saveReview, settings } from './data.js'
 import { ReviewBoard } from './board.js'
+import { loadStrong, onMobileData, removeStrong, strong } from './strong.js'
 import { play, soundFor, unlock } from './sound.js'
 
 const app = document.getElementById('app')
@@ -32,7 +33,11 @@ const dateOf = g => new Date(g.end * 1000).toLocaleDateString('he-IL', { day: 'n
 const clockText = s => s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ---------- sync ----------
-const needsWork = id => !S.reviews.has(id) || S.reviews.get(id).quick
+const needsWork = id => { const r = S.reviews.get(id); return !r || r.quick || (queue.strongUp && r.engine !== 'full') }
+function engineChanged() {
+  if (strong.state === 'ready') queue.strongUp ? queueMissing() : queue.prepareStrong()
+  view?.refresh?.()
+}
 function queueMissing() {
   if (settings.get('auto', true)) queue.add(S.games.filter(g => needsWork(g.uuid)))
 }
@@ -100,14 +105,15 @@ function gameRow(g) {
 function list() {
   const draw = () => {
     const done = S.games.filter(g => S.reviews.has(g.uuid)).length
-    const quick = S.games.some(g => S.reviews.get(g.uuid)?.quick)
+    const quick = S.games.some(g => needsWork(g.uuid))
+    const loading = strong.state === 'loading' && strong.progress ? ` מוריד את המנוע החזק, פעם אחת בלבד: ${strong.progress}%.` : ''
     const fresh = S.games.find(g => g.uuid === S.fresh)
     const status = S.error || (S.syncing ? 'בודק אם יש משחקים חדשים…' : done < S.games.length ? `${done} מתוך ${S.games.length} סקירות מוכנות. השאר בדרך, כל עוד האפליקציה פתוחה.` : quick ? 'כל הסקירות מוכנות. מדייק אותן ברקע.' : `כל ${done} המשחקים נותחו.`)
     app.innerHTML = `<header><h1>המשחקים שלי</h1>
       <button class="icon" data-a="sync" aria-label="עדכון משחקים" ${S.syncing ? 'disabled' : ''}>${icon(I.sync)}</button>
       <a class="icon" href="#/trends" aria-label="הדפוסים שלי" style="color:inherit">${icon(I.chart)}</a>
       <a class="icon" href="#/settings" aria-label="הגדרות" style="color:inherit">${icon(I.gear)}</a></header>
-      <div class="status" role="status">${esc(status)}</div>${fresh ? `<div class="pad" style="padding-bottom:0"><a class="fresh" href="#/g/${fresh.uuid}"><span><b>המשחק האחרון שלך</b><br>נגד <span class="ltr">${esc(opponent(fresh).name)}</span></span><span>${S.reviews.has(fresh.uuid) ? 'לסקירה' : 'כמעט מוכן'}</span></a></div>` : ''}${S.games.map(gameRow).join('')}`
+      <div class="status" role="status">${esc(status + loading)}</div>${fresh ? `<div class="pad" style="padding-bottom:0"><a class="fresh" href="#/g/${fresh.uuid}"><span><b>המשחק האחרון שלך</b><br>נגד <span class="ltr">${esc(opponent(fresh).name)}</span></span><span>${S.reviews.has(fresh.uuid) ? 'לסקירה' : 'כמעט מוכן'}</span></a></div>` : ''}${S.games.map(gameRow).join('')}`
     $('[data-a=sync]').onclick = () => { checkNew(); sync() }
   }
   draw()
@@ -143,6 +149,7 @@ function report(g) {
       <p class="dim small" style="text-align:center;margin:8px 0 0">${r.quick ? 'דיוק ראשוני, מתעדכן בעוד רגע' : 'דיוק'}${g.official ? ` · ב-chess.com: <span class="ltr">${pct(g.official.white)} / ${pct(g.official.black)}</span>` : ''}</p></div>
       <div class="card"><table><thead><tr><th>מהלכים</th><th>לבן</th><th>שחור</th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="card"><table><thead><tr><th>דיוק לפי שלב</th><th>לבן</th><th>שחור</th></tr></thead><tbody>${phases}</tbody></table>
+      <p class="small dim" style="margin:8px 4px 0">מנוע: <span class="ltr">Stockfish 19${r.engine === 'full' ? '' : ' Lite'}</span> · עומק ${r.depth}</p>
       ${r.opening ? `<p class="small dim" style="margin:8px 4px 0">פתיחה: <span class="ltr">${esc(openingName(r.opening))}</span></p>` : ''}</div></div>
       <div class="foot"><button class="primary wide">התחלת הסקירה</button></div>`
     $('.foot button').onclick = () => { location.hash = `#/g/${g.uuid}/1` }
@@ -286,7 +293,7 @@ function moves(g, startPly, startRetry) {
   addEventListener('keydown', keys)
   show(false)
   if (startRetry && ERRORS.includes(r.moves[ply - 1]?.cls)) retry()
-  if (r.quick) queue.prioritise(g)
+  if (needsWork(g.uuid)) queue.prioritise(g)
   return { refresh: () => { if (mode === 'game' && S.reviews.get(g.uuid) !== r) show(false) }, close: () => { token++; removeEventListener('keydown', keys); board.destroy() } }
 }
 
@@ -325,20 +332,29 @@ function options() {
   const draw = () => {
     app.innerHTML = `<header><a class="icon" href="#/" aria-label="חזרה לרשימה" style="color:inherit">${icon(I.back)}</a><h1>הגדרות</h1></header><div class="pad">
       <div class="card"><h2>עומק הניתוח</h2>${seg('depth', 'normal', [['fast', 'מהיר'], ['normal', 'רגיל'], ['deep', 'מעמיק']])}<p class="dim small">עמוק יותר פירושו מדויק יותר, אבל איטי יותר וצורך יותר סוללה. חל על משחקים שעוד לא נותחו.</p></div>
+      <div class="card"><label class="check"><input type="checkbox" data-k="strong" ${settings.get('strong', true) ? 'checked' : ''}> המנוע החזק ביותר</label>
+        <p class="dim small" style="margin:0">Stockfish 19 המלא. הורדה חד-פעמית של 99MB. ${{ off: '', ready: '<b>פעיל.</b>', loading: `מוריד… ${strong.progress}%`, waiting: 'ממתין לחיבור Wi-Fi או לרשת יציבה.', failed: 'אין במכשיר מספיק זיכרון, ולכן פועלת הגרסה הקלה.' }[strong.state]}</p>
+        ${strong.state === 'waiting' ? '<button class="secondary wide" data-a="dl" style="margin-top:10px">להוריד עכשיו</button>' : ''}</div>
       <div class="card"><h2>כמה משחקים אחרונים להביא</h2>${seg('count', 50, [[20, '20'], [50, '50'], [100, '100'], [200, '200']])}</div>
-      <div class="card"><label class="check"><input type="checkbox" ${settings.get('auto', true) ? 'checked' : ''}> ניתוח אוטומטי של כל משחק חדש</label>
+      <div class="card"><label class="check"><input type="checkbox" data-k="auto" ${settings.get('auto', true) ? 'checked' : ''}> ניתוח אוטומטי של כל משחק חדש</label>
       <label class="check"><input type="checkbox" data-k="sound" ${settings.get('sound', true) ? 'checked' : ''}> צלילי מהלכים</label></div>
-      <div class="card"><p style="margin-top:0">משתמש: <b class="ltr">${esc(S.user)}</b></p><button class="secondary wide">החלפת משתמש</button></div>
+      <div class="card"><p style="margin-top:0">משתמש: <b class="ltr">${esc(S.user)}</b></p><button class="secondary wide" data-a="switch">החלפת משתמש</button></div>
       <p class="dim small">הניתוח נעשה במכשיר שלך עם Stockfish 19 (GPL-3.0). הסיווגים והדיוק דומים לאלה של chess.com, אך לא זהים. האפליקציה אינה קשורה ל-chess.com.</p></div>`
     app.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
       const k = b.parentElement.dataset.k; settings.set(k, JSON.parse(b.dataset.v)); draw(); if (k === 'count') sync(true)
     })
     $('[data-k=sound]').onchange = e => { settings.set('sound', e.target.checked); play('move') }
-    $('.check input').onchange = e => { settings.set('auto', e.target.checked); e.target.checked ? queueMissing() : queue.clear() }
-    $('.secondary').onclick = () => { queue.clear(); S.user = ''; S.games = []; settings.set('user', ''); location.hash = '#/'; route() }
+    $('[data-k=strong]').onchange = async e => {
+      settings.set('strong', e.target.checked)
+      if (e.target.checked) { settings.set('strong-tries', 0); if (strong.state === 'failed') strong.state = 'off'; loadStrong(engineChanged) }
+      else { queue.clear(); await removeStrong(); queue.dropStrong(); queueMissing(); draw() }
+    }
+    if ($('[data-a=dl]')) $('[data-a=dl]').onclick = () => loadStrong(engineChanged, true)
+    $('[data-k=auto]').onchange = e => { settings.set('auto', e.target.checked); e.target.checked ? queueMissing() : queue.clear() }
+    $('[data-a=switch]').onclick = () => { queue.clear(); S.user = ''; S.games = []; settings.set('user', ''); location.hash = '#/'; route() }
   }
   draw()
-  return {}
+  return { refresh: draw }
 }
 
 // ---------- routing ----------
@@ -364,7 +380,10 @@ async function start() {
   // Browsers allow audio only after a touch.
   addEventListener('pointerdown', unlock, { passive: true })
   route()
-  checkNew().then(() => S.user && sync(true))
+  queue.addEventListener('engine', engineChanged)
+  checkNew().then(() => S.user && sync(true)).finally(() => loadStrong(engineChanged))
+  const retry = () => { if (strong.state === 'waiting' && !onMobileData()) loadStrong(engineChanged) }
+  addEventListener('online', retry); navigator.connection?.addEventListener?.('change', retry)
   // Coming back from a game: look at once, then every few seconds for a while, then once a minute.
   let since = Date.now(), last = Date.now()
   const back = () => { if (!document.hidden) { since = last = Date.now(); checkNew() } }
