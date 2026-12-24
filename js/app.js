@@ -2,7 +2,7 @@ import { Chess } from '../vendor/chess.js'
 import { CLASSES, ERRORS, fromUci, parseGame, toUci, winFor, winWhite, VALUE } from './classify.js'
 import { LABEL, TAG_LABEL, evalText, ltr, pretty, sanLine } from './explain.js'
 import { DEPTH, Engine, REVIEW_VERSION, ReviewQueue } from './engine.js'
-import { REASON, fetchGames, loadGames, loadReviews, saveGames, saveReview, settings } from './data.js'
+import { REASON, fetchGames, fetchRecent, loadGames, loadReviews, saveGames, saveReview, settings } from './data.js'
 import { ReviewBoard } from './board.js'
 
 const app = document.getElementById('app')
@@ -17,7 +17,7 @@ const TIME = { bullet: 'בולט', blitz: 'בליץ', rapid: 'ראפיד', daily
 const PHASE = { opening: 'פתיחה', middlegame: 'אמצע משחק', endgame: 'סיום' }
 const pct = x => x == null ? '—' : x.toFixed(1)
 
-const S = { user: settings.get('user', ''), games: [], reviews: new Map(), syncing: false, error: '' }
+const S = { user: settings.get('user', ''), games: [], reviews: new Map(), syncing: false, error: '', fresh: null }
 let queue, view = null
 
 function toast(text) {
@@ -31,8 +31,24 @@ const dateOf = g => new Date(g.end * 1000).toLocaleDateString('he-IL', { day: 'n
 const clockText = s => s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ---------- sync ----------
+const needsWork = id => !S.reviews.has(id) || S.reviews.get(id).quick
 function queueMissing() {
-  if (settings.get('auto', true)) queue.add(S.games.filter(g => !S.reviews.has(g.uuid)))
+  if (settings.get('auto', true)) queue.add(S.games.filter(g => needsWork(g.uuid)))
+}
+/** Looks for a game that has just ended and puts it ahead of everything else. */
+async function checkNew() {
+  if (!S.user || document.hidden || checkNew.busy) return
+  checkNew.busy = true
+  try {
+    const user = S.user, known = new Set(S.games.map(g => g.uuid)), newest = S.games[0]?.end || 0
+    const found = (await fetchRecent(user)).filter(g => !known.has(g.uuid) && g.end >= newest).sort((a, b) => a.end - b.end)
+    if (user !== S.user || !found.length) return
+    await saveGames(found)
+    S.games = await loadGames(user); S.fresh = found.at(-1).uuid
+    found.slice(-5).forEach(g => queue.prioritise(g))
+    queueMissing(); view?.refresh?.()
+    if (location.hash.startsWith('#/g/')) toast('משחק חדש נוסף לרשימה')
+  } catch { /* offline: the next check tries again */ } finally { checkNew.busy = false }
 }
 async function sync(quiet) {
   if (S.syncing) return
@@ -83,13 +99,15 @@ function gameRow(g) {
 function list() {
   const draw = () => {
     const done = S.games.filter(g => S.reviews.has(g.uuid)).length
-    const status = S.error || (S.syncing ? 'בודק אם יש משחקים חדשים…' : done < S.games.length ? `נותחו ${done} מתוך ${S.games.length}. הניתוח ממשיך כל עוד האפליקציה פתוחה.` : `כל ${done} המשחקים נותחו.`)
+    const quick = S.games.some(g => S.reviews.get(g.uuid)?.quick)
+    const fresh = S.games.find(g => g.uuid === S.fresh)
+    const status = S.error || (S.syncing ? 'בודק אם יש משחקים חדשים…' : done < S.games.length ? `${done} מתוך ${S.games.length} סקירות מוכנות. השאר בדרך, כל עוד האפליקציה פתוחה.` : quick ? 'כל הסקירות מוכנות. מדייק אותן ברקע.' : `כל ${done} המשחקים נותחו.`)
     app.innerHTML = `<header><h1>המשחקים שלי</h1>
       <button class="icon" data-a="sync" aria-label="עדכון משחקים" ${S.syncing ? 'disabled' : ''}>${icon(I.sync)}</button>
       <a class="icon" href="#/trends" aria-label="הדפוסים שלי" style="color:inherit">${icon(I.chart)}</a>
       <a class="icon" href="#/settings" aria-label="הגדרות" style="color:inherit">${icon(I.gear)}</a></header>
-      <div class="status" role="status">${esc(status)}</div>${S.games.map(gameRow).join('')}`
-    $('[data-a=sync]').onclick = () => sync()
+      <div class="status" role="status">${esc(status)}</div>${fresh ? `<div class="pad" style="padding-bottom:0"><a class="fresh" href="#/g/${fresh.uuid}"><span><b>המשחק האחרון שלך</b><br>נגד <span class="ltr">${esc(opponent(fresh).name)}</span></span><span>${S.reviews.has(fresh.uuid) ? 'לסקירה' : 'כמעט מוכן'}</span></a></div>` : ''}${S.games.map(gameRow).join('')}`
+    $('[data-a=sync]').onclick = () => { checkNew(); sync() }
   }
   draw()
   return { refresh: draw, progress: id => { const el = $(`[data-id="${id}"]`), g = S.games.find(x => x.uuid === id); if (el && g) el.outerHTML = gameRow(g) } }
@@ -116,19 +134,20 @@ function report(g) {
       if (failed) $('.primary').onclick = () => { queue.prioritise(g); draw() }
       return
     }
-    lock?.release?.()
+    if (!r.quick) lock?.release?.()
     const rows = CLASSES.filter(c => c !== 'forced' || r.white.counts[c] + r.black.counts[c]).map(c => `<tr><td>${badge(c)} ${LABEL[c]}</td><td style="color:${COLOR[c]}">${r.white.counts[c]}</td><td style="color:${COLOR[c]}">${r.black.counts[c]}</td></tr>`).join('')
     const phases = Object.keys(PHASE).map(p => `<tr><td>${PHASE[p]}</td><td>${pct(r.white.phases[p])}</td><td>${pct(r.black.phases[p])}</td></tr>`).join('')
     app.innerHTML = `${head}<div class="pad"><div class="card">${graph(r)}</div>
       <div class="card"><div class="vs">${names}<div><span class="num w">${pct(r.white.accuracy)}</span></div><div><span class="num b">${pct(r.black.accuracy)}</span></div></div>
-      <p class="dim small" style="text-align:center;margin:8px 0 0">דיוק${g.official ? ` · ב-chess.com: <span class="ltr">${pct(g.official.white)} / ${pct(g.official.black)}</span>` : ''}</p></div>
+      <p class="dim small" style="text-align:center;margin:8px 0 0">${r.quick ? 'דיוק ראשוני, מתעדכן בעוד רגע' : 'דיוק'}${g.official ? ` · ב-chess.com: <span class="ltr">${pct(g.official.white)} / ${pct(g.official.black)}</span>` : ''}</p></div>
       <div class="card"><table><thead><tr><th>מהלכים</th><th>לבן</th><th>שחור</th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="card"><table><thead><tr><th>דיוק לפי שלב</th><th>לבן</th><th>שחור</th></tr></thead><tbody>${phases}</tbody></table>
       ${r.opening ? `<p class="small dim" style="margin:8px 4px 0">פתיחה: <span class="ltr">${esc(openingName(r.opening))}</span></p>` : ''}</div></div>
       <div class="foot"><button class="primary wide">התחלת הסקירה</button></div>`
     $('.foot button').onclick = () => { location.hash = `#/g/${g.uuid}/1` }
   }
-  if (!S.reviews.has(g.uuid)) { queue.prioritise(g); wake() }
+  if (S.fresh === g.uuid) S.fresh = null
+  if (needsWork(g.uuid)) { queue.prioritise(g); wake() }
   draw()
   return {
     refresh: draw, close: () => lock?.release?.(),
@@ -138,7 +157,8 @@ function report(g) {
 
 let helper
 function moves(g, startPly, startRetry) {
-  const r = S.reviews.get(g.uuid), game = parseGame(g.pgn), n = game.moves.length
+  let r = S.reviews.get(g.uuid)
+  const game = parseGame(g.pgn), n = game.moves.length
   let ply = Math.min(n, Math.max(0, startPly)), flipped = g.color === 'b', mode = 'game', line = null, token = 0
   const isKey = i => ['brilliant', 'great', 'miss', 'mistake', 'blunder'].includes(r.moves[i - 1]?.cls)
   app.innerHTML = `<div class="review"><header><a class="icon" href="#/g/${g.uuid}" aria-label="חזרה לסיכום" style="color:inherit">${icon(I.back)}</a><h1><span class="ltr">${esc(opponent(g).name)}</span></h1>
@@ -166,7 +186,10 @@ function moves(g, startPly, startRetry) {
     }
   }
 
+  const paint = () => app.querySelectorAll('.strip [data-ply]').forEach((b, i) => { const c = r.moves[i].cls; b.style.color = ['good', 'excellent', 'best', 'book', 'forced'].includes(c) ? '' : COLOR[c] })
   function show(animate = true) {
+    const latest = S.reviews.get(g.uuid)
+    if (latest !== r) { r = latest; paint() }
     token++; mode = 'game'; board.input(null)
     const m = game.moves[ply - 1], v = r.moves[ply - 1], ev = r.evals[ply][0], best = ply ? r.evals[ply - 1][0].pv?.[0] : null
     const wrong = m && best && best !== m.uci && ['good', ...ERRORS].includes(v.cls)
@@ -254,7 +277,8 @@ function moves(g, startPly, startRetry) {
   addEventListener('keydown', keys)
   show(false)
   if (startRetry && ERRORS.includes(r.moves[ply - 1]?.cls)) retry()
-  return { close: () => { token++; removeEventListener('keydown', keys); board.destroy() } }
+  if (r.quick) queue.prioritise(g)
+  return { refresh: () => { if (mode === 'game' && S.reviews.get(g.uuid) !== r) show(false) }, close: () => { token++; removeEventListener('keydown', keys); board.destroy() } }
 }
 
 function trends() {
@@ -320,16 +344,21 @@ function route() {
 async function start() {
   const [book, reviews] = await Promise.all([fetch('data/book.json').then(r => r.json()), loadReviews()])
   for (const [k, v] of reviews) if (v.version === REVIEW_VERSION) S.reviews.set(k, v)
-  queue = new ReviewQueue({ book, depth: () => settings.get('depth', 'normal'), save: async (id, r) => { S.reviews.set(id, r); await saveReview(id, r) } })
+  queue = new ReviewQueue({ book, depth: () => settings.get('depth', 'normal'), get: id => S.reviews.get(id), save: async (id, r) => { S.reviews.set(id, r); await saveReview(id, r) } })
   queue.addEventListener('progress', e => view?.progress?.(e.detail.uuid))
   for (const t of ['done', 'failed']) queue.addEventListener(t, () => view?.refresh?.())
   if (S.user) S.games = await loadGames(S.user)
+  queue.warm()
   addEventListener('hashchange', route)
   route()
-  if (S.user) sync(true)
-  let last = Date.now()
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.user && Date.now() - last > 60000) { last = Date.now(); sync(true) } })
+  checkNew().then(() => S.user && sync(true))
+  // Coming back from a game: look at once, then every few seconds for a while, then once a minute.
+  let since = Date.now(), last = Date.now()
+  const back = () => { if (!document.hidden) { since = last = Date.now(); checkNew() } }
+  document.addEventListener('visibilitychange', back)
+  addEventListener('pageshow', back); addEventListener('online', back)
+  setInterval(() => { if (!document.hidden && Date.now() - last >= (Date.now() - since < 180000 ? 8000 : 60000)) { last = Date.now(); checkNew() } }, 2000)
   navigator.storage?.persist?.()
-  if ('serviceWorker' in navigator && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') navigator.serviceWorker.register('sw.js')
+  if ('serviceWorker' in navigator && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') navigator.serviceWorker.register('sw.js').catch(e => console.warn('offline mode unavailable', e))
 }
 start().catch(e => { console.error(e); app.innerHTML = `<p class="pad error">האפליקציה לא נטענה: ${esc(e.message)}</p>` })

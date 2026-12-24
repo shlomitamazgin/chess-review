@@ -4,6 +4,8 @@ import { explain } from './explain.js'
 
 const ENGINE_URL = 'vendor/stockfish/stockfish-19-lite-single.js'
 export const DEPTH = { fast: 12, normal: 15, deep: 18 }
+// The first pass gives a readable review within seconds; the full pass then replaces it.
+const QUICK = 10
 export const REVIEW_VERSION = 3
 
 /** One Stockfish worker. analyse() calls must not overlap. */
@@ -38,14 +40,20 @@ export class Engine {
       this.worker.postMessage(`go depth ${depth} movetime 6000`)
     })
   }
+  stop() { this.worker.postMessage('stop') }
   quit() { this.worker.terminate() }
 }
 
 /** Reviews games one after another; the game on screen always goes first. */
 export class ReviewQueue extends EventTarget {
-  constructor({ book, save, depth }) {
+  constructor({ book, save, depth, get }) {
     super()
-    Object.assign(this, { book, save, depth, queue: [], partial: new Map(), current: null, engines: null, failed: new Set() })
+    Object.assign(this, { book, save, depth, get, queue: [], partial: new Map(), current: null, engines: null, failed: new Set() })
+  }
+  /** Loads the engines ahead of time, so a new game does not wait for them. */
+  warm() {
+    // Two single-threaded engines keep a phone responsive while roughly halving the wait.
+    return this.engines ??= Array.from({ length: (navigator.hardwareConcurrency || 2) >= 4 ? 2 : 1 }, () => new Engine())
   }
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })) }
   add(games) {
@@ -55,23 +63,30 @@ export class ReviewQueue extends EventTarget {
   has(uuid) { return this.current?.uuid === uuid || this.queue.some(g => g.uuid === uuid) }
   prioritise(game) {
     this.failed.delete(game.uuid)
+    this.front = game.uuid
     if (this.current?.uuid === game.uuid) return
     this.queue = [game, ...this.queue.filter(g => g.uuid !== game.uuid)]
-    if (this.current) { this.queue.splice(1, 0, this.current); this.interrupted = true }
+    if (this.current) { this.queue.splice(1, 0, this.current); this.interrupted = true; this.engines?.forEach(e => e.stop()) }
     this.pump()
   }
-  clear() { this.queue = []; this.interrupted = true; this.partial.clear() }
+  clear() { this.queue = []; this.interrupted = true; this.engines?.forEach(e => e.stop()); this.partial.clear() }
+  /** The game on screen first, then a quick pass for every game that has none, then the full passes. */
+  take() {
+    let i = this.queue.findIndex(g => g.uuid === this.front)
+    if (i < 0) i = this.queue.findIndex(g => !this.get(g.uuid))
+    return this.queue.splice(Math.max(0, i), 1)[0]
+  }
   progress(uuid) { const p = this.partial.get(uuid); return p ? p.evals.filter(Boolean).length / p.evals.length : 0 }
 
   async pump() {
     if (this.running) return
     this.running = true
     while (this.queue.length) {
-      const game = this.current = this.queue.shift()
+      const game = this.current = this.take()
       this.interrupted = false
       try {
         const review = await this.review(game)
-        if (review) { await this.save(game.uuid, review); this.partial.delete(game.uuid); this.queue = this.queue.filter(g => g.uuid !== game.uuid); this.emit('done', { uuid: game.uuid }) }
+        if (review) { await this.save(game.uuid, review); this.partial.delete(game.uuid); this.queue = this.queue.filter(g => g.uuid !== game.uuid); if (review.quick) this.queue.unshift(game); this.emit('done', { uuid: game.uuid }) }
       } catch (err) {
         console.error('review failed', game.uuid, err)
         this.failed.add(game.uuid)
@@ -85,9 +100,9 @@ export class ReviewQueue extends EventTarget {
   }
 
   async review(game) {
-    // Two single-threaded engines keep a phone responsive while roughly halving the wait.
-    this.engines ??= Array.from({ length: (navigator.hardwareConcurrency || 2) >= 4 ? 2 : 1 }, () => new Engine())
-    const parsed = parseGame(game.pgn), n = parsed.fens.length, depth = DEPTH[this.depth()]
+    this.warm()
+    const quick = !this.get(game.uuid)
+    const parsed = parseGame(game.pgn), n = parsed.fens.length, depth = quick ? QUICK : DEPTH[this.depth()]
     let p = this.partial.get(game.uuid)
     if (!p || p.depth !== depth) this.partial.set(game.uuid, p = { depth, evals: Array(n).fill(null) })
     const share = Math.ceil(n / this.engines.length)
@@ -96,7 +111,9 @@ export class ReviewQueue extends EventTarget {
       for (let i = k * share; i < Math.min(n, (k + 1) * share); i++) {
         if (this.interrupted) return
         if (p.evals[i]) continue
-        p.evals[i] = await engine.analyse(parsed.fens[i], depth)
+        const lines = await engine.analyse(parsed.fens[i], depth)
+        if (this.interrupted) return // stopped early, so the result is too shallow to keep
+        p.evals[i] = lines
         this.emit('progress', { uuid: game.uuid, value: this.progress(game.uuid) })
       }
     }))
@@ -107,6 +124,6 @@ export class ReviewQueue extends EventTarget {
     review.moves.forEach((m, i) => Object.assign(m, { san: parsed.moves[i].san, clock: parsed.moves[i].clock }, explain({
       fen: parsed.fens[i], fenAfter: parsed.fens[i + 1], before: p.evals[i], after: p.evals[i + 1], move: parsed.moves[i], cls: m.cls, opening: m.opening, prevMove: parsed.moves[i - 1],
     })))
-    return { version: REVIEW_VERSION, depth, evals: p.evals, ...review }
+    return { version: REVIEW_VERSION, quick, depth, evals: p.evals, ...review }
   }
 }
