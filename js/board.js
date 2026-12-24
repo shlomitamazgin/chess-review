@@ -11,7 +11,7 @@ export class ReviewBoard {
     this.board = new Chessboard(el, {
       orientation: flipped ? COLOR.black : COLOR.white,
       assetsUrl: 'vendor/cm-chessboard/assets/',
-      style: { cssClass: 'review-theme', borderType: BORDER_TYPE.none, animationDuration: matchMedia('(prefers-reduced-motion:reduce)').matches ? 0 : 200, pieces: { file: 'pieces/staunty.svg' } },
+      style: { cssClass: 'review-theme', borderType: BORDER_TYPE.none, animationDuration: matchMedia('(prefers-reduced-motion:reduce)').matches ? 0 : 200, pieces: { file: '../../../pieces.svg' } },
       extensions: [{ class: Markers, props: { autoMarkers: null } }, { class: Arrows }],
     })
   }

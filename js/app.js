@@ -4,6 +4,7 @@ import { LABEL, TAG_LABEL, evalText, ltr, pretty, sanLine } from './explain.js'
 import { DEPTH, Engine, REVIEW_VERSION, ReviewQueue } from './engine.js'
 import { REASON, fetchGames, fetchRecent, loadGames, loadReviews, saveGames, saveReview, settings } from './data.js'
 import { ReviewBoard } from './board.js'
+import { play, soundFor, unlock } from './sound.js'
 
 const app = document.getElementById('app')
 const $ = (s, el = app) => el.querySelector(s)
@@ -187,7 +188,11 @@ function moves(g, startPly, startRetry) {
   }
 
   const paint = () => app.querySelectorAll('.strip [data-ply]').forEach((b, i) => { const c = r.moves[i].cls; b.style.color = ['good', 'excellent', 'best', 'book', 'forced'].includes(c) ? '' : COLOR[c] })
+  let heard = null
   function show(animate = true) {
+    // Sound follows real steps only, not redraws of the same position.
+    if (animate && heard !== ply) play(ply ? soundFor(game.moves[ply - 1].san) : 'move')
+    heard = ply
     const latest = S.reviews.get(g.uuid)
     if (latest !== r) { r = latest; paint() }
     token++; mode = 'game'; board.input(null)
@@ -224,6 +229,8 @@ function moves(g, startPly, startRetry) {
   }
   function showLine() {
     const { steps, i, from } = line, s = steps[i]
+    if (line.heard !== i) play(s.m ? soundFor(s.m.san) : 'move')
+    line.heard = i; heard = null
     board.set(s.fen, { animate: true, last: s.m && [s.m.from, s.m.to], color: '#81b64c' })
     bar(winWhite(r.evals[from][0]))
     coach(`<span>המשך המנוע</span><span class="ev ltr">${evalText(r.evals[from][0])}</span>`, ltr(steps.slice(1).map((x, k) => k + 1 === i ? `<b style="background:#d8ebc4;border-radius:4px;padding:0 3px">${pretty(x.m.san)}</b>` : pretty(x.m.san)).join(' ')))
@@ -241,20 +248,22 @@ function moves(g, startPly, startRetry) {
     }
     const answer = async m => {
       const uci = toUci(m)
-      board.input(null)
+      board.input(null); heard = null
+      play(soundFor(m.san))
       const good = exact => {
+        setTimeout(() => play('right'), 160)
         board.set(m.after, { last: [m.from, m.to], cls: exact ? 'best' : 'good', color: COLOR.best, glyph: exact ? '★' : '✓' })
         coach(`${badge(exact ? 'best' : 'good')}<span>${pretty(m.san)}</span>`, exact ? 'בדיוק! זה המהלך הטוב ביותר.' : `מהלך טוב. המנוע מעדיף במעט את ${pretty(sanLine(fen, [best])[0])}.`)
         actions([{ label: 'חזרה למשחק', go: true, run: () => show() }, { label: 'ההמשך הטוב', run: () => playLine(ply - 1, before.pv) }])
       }
       if (uci === best) return good(true)
-      if (uci === game.moves[ply - 1].uci) return ask('זה המהלך ששוחק במשחק. כדאי לחפש מהלך אחר.')
+      if (uci === game.moves[ply - 1].uci) return play('wrong'), ask('זה המהלך ששוחק במשחק. כדאי לחפש מהלך אחר.')
       board.set(m.after, { last: [m.from, m.to], color: '#b3afa9' }); coach(`<span>${pretty(m.san)}</span>`, 'בודק את המהלך…'); actions([])
       try {
         helper ??= new Engine()
         const [ev] = await helper.analyse(m.after, DEPTH.fast, 1)
         if (my !== token) return
-        winFor(before, me) - winFor(ev, me) < 5 ? good(false) : ask(`${pretty(m.san)} עדיין לא מספיק טוב (${ltr(evalText(ev))}). אפשר לנסות שוב.`)
+        winFor(before, me) - winFor(ev, me) < 5 ? good(false) : (play('wrong'), ask(`${pretty(m.san)} עדיין לא מספיק טוב (${ltr(evalText(ev))}). אפשר לנסות שוב.`))
       } catch { helper = null; if (my === token) ask('הבדיקה נכשלה. אפשר לנסות שוב.') }
     }
     ask(`במשחק שוחק ${pretty(game.moves[ply - 1].san)}. אפשר לגרור כלי או להקיש עליו.`)
@@ -317,12 +326,14 @@ function options() {
     app.innerHTML = `<header><a class="icon" href="#/" aria-label="חזרה לרשימה" style="color:inherit">${icon(I.back)}</a><h1>הגדרות</h1></header><div class="pad">
       <div class="card"><h2>עומק הניתוח</h2>${seg('depth', 'normal', [['fast', 'מהיר'], ['normal', 'רגיל'], ['deep', 'מעמיק']])}<p class="dim small">עמוק יותר פירושו מדויק יותר, אבל איטי יותר וצורך יותר סוללה. חל על משחקים שעוד לא נותחו.</p></div>
       <div class="card"><h2>כמה משחקים אחרונים להביא</h2>${seg('count', 50, [[20, '20'], [50, '50'], [100, '100'], [200, '200']])}</div>
-      <div class="card"><label class="check"><input type="checkbox" ${settings.get('auto', true) ? 'checked' : ''}> ניתוח אוטומטי של כל משחק חדש</label></div>
+      <div class="card"><label class="check"><input type="checkbox" ${settings.get('auto', true) ? 'checked' : ''}> ניתוח אוטומטי של כל משחק חדש</label>
+      <label class="check"><input type="checkbox" data-k="sound" ${settings.get('sound', true) ? 'checked' : ''}> צלילי מהלכים</label></div>
       <div class="card"><p style="margin-top:0">משתמש: <b class="ltr">${esc(S.user)}</b></p><button class="secondary wide">החלפת משתמש</button></div>
       <p class="dim small">הניתוח נעשה במכשיר שלך עם Stockfish 19 (GPL-3.0). הסיווגים והדיוק דומים לאלה של chess.com, אך לא זהים. האפליקציה אינה קשורה ל-chess.com.</p></div>`
     app.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
       const k = b.parentElement.dataset.k; settings.set(k, JSON.parse(b.dataset.v)); draw(); if (k === 'count') sync(true)
     })
+    $('[data-k=sound]').onchange = e => { settings.set('sound', e.target.checked); play('move') }
     $('.check input').onchange = e => { settings.set('auto', e.target.checked); e.target.checked ? queueMissing() : queue.clear() }
     $('.secondary').onclick = () => { queue.clear(); S.user = ''; S.games = []; settings.set('user', ''); location.hash = '#/'; route() }
   }
@@ -350,6 +361,8 @@ async function start() {
   if (S.user) S.games = await loadGames(S.user)
   queue.warm()
   addEventListener('hashchange', route)
+  // Browsers allow audio only after a touch.
+  addEventListener('pointerdown', unlock, { passive: true })
   route()
   checkNew().then(() => S.user && sync(true))
   // Coming back from a game: look at once, then every few seconds for a while, then once a minute.
