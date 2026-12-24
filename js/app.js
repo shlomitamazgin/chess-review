@@ -451,23 +451,30 @@ function route() {
   if (!S.user) return setup()
   const [, page, id, ply, extra] = location.hash.split('/')
   const g = page === 'g' && S.games.find(x => x.uuid === id)
+  if (g) upgrade(g)
   if (g) view = ply != null && S.reviews.has(id) ? moves(g, +ply || 0, extra === 'retry') : report(g)
   else view = page === 'trends' ? trends() : page === 'settings' ? options() : list()
 }
 
-/** Applies the current rules to reviews saved by an earlier version, from their stored engine lines. */
-async function upgradeReviews(book) {
-  const old = S.games.filter(g => S.reviews.get(g.uuid)?.version < REVIEW_VERSION)
-  if (!old.length) return
-  app.innerHTML = '<p class="pad dim">מעדכן את הסקירות השמורות…</p>'
-  for (const g of old) {
-    await new Promise(r => setTimeout(r))
-    const r = S.reviews.get(g.uuid)
-    try {
-      const fresh = { ...r, ...buildReview(parseGame(g.pgn), r.evals, book) }
-      S.reviews.set(g.uuid, fresh); await saveReview(g.uuid, fresh)
-    } catch (e) { console.warn('review will be redone', e); S.reviews.delete(g.uuid) }
+/** Applies the current rules to a review saved by an earlier version, from its stored engine lines. */
+function upgrade(g) {
+  const old = S.reviews.get(g.uuid)
+  if (!old || old.version >= REVIEW_VERSION) return
+  try {
+    const fresh = { ...old, ...buildReview(parseGame(g.pgn), old.evals, S.book) }
+    S.reviews.set(g.uuid, fresh)
+    return saveReview(g.uuid, fresh)
+  } catch (e) { console.warn('review will be redone', e); S.reviews.delete(g.uuid) }
+}
+/** The rest follow quietly, one at a time, so opening the app never waits for them. */
+async function upgradeAll() {
+  let changed = false
+  for (const g of [...S.games]) {
+    if (!(S.reviews.get(g.uuid)?.version < REVIEW_VERSION)) continue
+    await upgrade(g); changed = true
+    await new Promise(r => setTimeout(r, 60))
   }
+  if (changed) view?.refresh?.()
 }
 
 async function start() {
@@ -481,10 +488,10 @@ async function start() {
   addEventListener('hashchange', route)
   // Browsers allow audio only after a touch.
   addEventListener('pointerdown', unlock, { passive: true })
-  await upgradeReviews(book)
+  S.book = book
   route()
   queue.addEventListener('engine', engineChanged)
-  checkNew().then(() => S.user && sync(true)).finally(() => loadStrong(engineChanged))
+  checkNew().then(() => S.user && sync(true)).finally(() => { upgradeAll(); loadStrong(engineChanged) })
   const retry = () => { if (strong.state === 'waiting' && !onMobileData()) loadStrong(engineChanged) }
   addEventListener('online', retry); navigator.connection?.addEventListener?.('change', retry)
   // Coming back from a game: look at once, then every few seconds for a while, then once a minute.
