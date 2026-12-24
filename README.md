@@ -7,6 +7,7 @@
 - `npm start` – הרצה מקומית ב-http://localhost:8780
 - `npm test` – בדיקות הסיווג, הדיוק וההסברים
 - `tools/build-book.mjs` – בניית ספר הפתיחות מ-[lichess-org/chess-openings](https://github.com/lichess-org/chess-openings) (CC0)
+- `tools/make-pieces.mjs` – ציור הכלים המקוריים של האפליקציה (`app/pieces.svg`). הצלילים נוצרים בקוד, ב-`app/js/sound.js`
 - `tools/fit.mjs` – כיול נוסחת הדיוק מול ציונים שפורסמו ב-chess.com
 
 משחק חדש מזוהה בכל חזרה לאפליקציה ומקבל קודם סקירה מהירה (`QUICK`), שמוחלפת ברקע בניתוח המלא.

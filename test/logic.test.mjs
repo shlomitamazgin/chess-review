@@ -83,3 +83,8 @@ test('an even queen trade is not reported as a lost queen', () => {
   const r = explain({ fen, fenAfter: c.fen(), before: [cp(400, 'd8e7', 'f2e3')], after: [cp(900, 'f2f7', 'd8d4', 'f7f2', 'd4f2', 'f1f2', 'h8g7')], move: { ...m, uci: 'g8h8' }, cls: 'inaccuracy' })
   assert.ok(!r.text.includes('מלכה'), r.text)
 })
+test('each kind of move picks its own sound', async () => {
+  const { soundFor, SOUNDS } = await import('../app/js/sound.js')
+  const want = { e4: 'move', Nxe5: 'capture', 'O-O': 'castle', 'Qxf7+': 'check', 'e8=Q': 'promote', 'Qh4#': 'end' }
+  for (const [san, name] of Object.entries(want)) { assert.equal(soundFor(san), name); assert.ok(SOUNDS[name]) }
+})
