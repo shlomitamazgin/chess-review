@@ -1,0 +1,112 @@
+import { Chess } from '../vendor/chess.js'
+import { parseGame, reviewGame, terminalLine } from './classify.js'
+import { explain } from './explain.js'
+
+const ENGINE_URL = 'vendor/stockfish/stockfish-19-lite-single.js'
+export const DEPTH = { fast: 12, normal: 15, deep: 18 }
+export const REVIEW_VERSION = 3
+
+/** One Stockfish worker. analyse() calls must not overlap. */
+export class Engine {
+  constructor() {
+    this.worker = new Worker(ENGINE_URL)
+    this.worker.onmessage = e => this.onLine?.(String(e.data))
+    this.ready = new Promise((ok, fail) => {
+      const timer = setTimeout(() => fail(new Error('המנוע לא נטען')), 45000)
+      this.worker.onerror = e => { clearTimeout(timer); fail(new Error('המנוע לא נטען')); this.fail?.(new Error(e.message || 'המנוע נעצר')) }
+      this.onLine = l => { if (l.startsWith('uciok')) { clearTimeout(timer); ok() } }
+    })
+    this.ready.catch(() => {})
+    this.worker.postMessage('uci')
+  }
+
+  async analyse(fen, depth, multipv = 2) {
+    const over = terminalLine(new Chess(fen))
+    if (over) return [over]
+    await this.ready
+    const sign = fen.split(' ')[1] === 'w' ? 1 : -1
+    return new Promise((ok, fail) => {
+      const lines = []
+      this.fail = fail
+      this.onLine = l => {
+        if (l.startsWith('bestmove')) { this.fail = null; lines.length ? ok(lines.filter(Boolean)) : fail(new Error('המנוע לא החזיר תוצאה')); return }
+        const m = /^info depth (\d+) .*?multipv (\d+) score (cp|mate) (-?\d+) (?!lowerbound|upperbound).*? pv (.+)$/.exec(l)
+        if (m) lines[m[2] - 1] = { [m[3]]: sign * m[4], depth: +m[1], pv: m[5].trim().split(/\s+/).slice(0, 10) }
+      }
+      this.worker.postMessage(`setoption name MultiPV value ${multipv}`)
+      this.worker.postMessage(`position fen ${fen}`)
+      this.worker.postMessage(`go depth ${depth} movetime 6000`)
+    })
+  }
+  quit() { this.worker.terminate() }
+}
+
+/** Reviews games one after another; the game on screen always goes first. */
+export class ReviewQueue extends EventTarget {
+  constructor({ book, save, depth }) {
+    super()
+    Object.assign(this, { book, save, depth, queue: [], partial: new Map(), current: null, engines: null, failed: new Set() })
+  }
+  emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })) }
+  add(games) {
+    for (const g of games) if (!this.has(g.uuid) && !this.failed.has(g.uuid)) this.queue.push(g)
+    this.pump()
+  }
+  has(uuid) { return this.current?.uuid === uuid || this.queue.some(g => g.uuid === uuid) }
+  prioritise(game) {
+    this.failed.delete(game.uuid)
+    if (this.current?.uuid === game.uuid) return
+    this.queue = [game, ...this.queue.filter(g => g.uuid !== game.uuid)]
+    if (this.current) { this.queue.splice(1, 0, this.current); this.interrupted = true }
+    this.pump()
+  }
+  clear() { this.queue = []; this.interrupted = true; this.partial.clear() }
+  progress(uuid) { const p = this.partial.get(uuid); return p ? p.evals.filter(Boolean).length / p.evals.length : 0 }
+
+  async pump() {
+    if (this.running) return
+    this.running = true
+    while (this.queue.length) {
+      const game = this.current = this.queue.shift()
+      this.interrupted = false
+      try {
+        const review = await this.review(game)
+        if (review) { await this.save(game.uuid, review); this.partial.delete(game.uuid); this.queue = this.queue.filter(g => g.uuid !== game.uuid); this.emit('done', { uuid: game.uuid }) }
+      } catch (err) {
+        console.error('review failed', game.uuid, err)
+        this.failed.add(game.uuid)
+        this.engines?.forEach(e => e.quit()); this.engines = null
+        this.emit('failed', { uuid: game.uuid, message: err.message })
+      }
+      this.current = null
+    }
+    this.running = false
+    this.emit('idle')
+  }
+
+  async review(game) {
+    // Two single-threaded engines keep a phone responsive while roughly halving the wait.
+    this.engines ??= Array.from({ length: (navigator.hardwareConcurrency || 2) >= 4 ? 2 : 1 }, () => new Engine())
+    const parsed = parseGame(game.pgn), n = parsed.fens.length, depth = DEPTH[this.depth()]
+    let p = this.partial.get(game.uuid)
+    if (!p || p.depth !== depth) this.partial.set(game.uuid, p = { depth, evals: Array(n).fill(null) })
+    const share = Math.ceil(n / this.engines.length)
+    // Each engine takes a consecutive stretch so its hash table stays useful.
+    const jobs = await Promise.allSettled(this.engines.map(async (engine, k) => {
+      for (let i = k * share; i < Math.min(n, (k + 1) * share); i++) {
+        if (this.interrupted) return
+        if (p.evals[i]) continue
+        p.evals[i] = await engine.analyse(parsed.fens[i], depth)
+        this.emit('progress', { uuid: game.uuid, value: this.progress(game.uuid) })
+      }
+    }))
+    const bad = jobs.find(j => j.status === 'rejected')
+    if (bad) throw bad.reason
+    if (p.evals.some(e => !e)) return null
+    const review = reviewGame(parsed, p.evals, this.book)
+    review.moves.forEach((m, i) => Object.assign(m, { san: parsed.moves[i].san, clock: parsed.moves[i].clock }, explain({
+      fen: parsed.fens[i], fenAfter: parsed.fens[i + 1], before: p.evals[i], after: p.evals[i + 1], move: parsed.moves[i], cls: m.cls, opening: m.opening, prevMove: parsed.moves[i - 1],
+    })))
+    return { version: REVIEW_VERSION, depth, evals: p.evals, ...review }
+  }
+}
