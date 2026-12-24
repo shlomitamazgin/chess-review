@@ -3,7 +3,8 @@ const API = 'https://api.chess.com/pub/player/'
 
 async function getJson(url) {
   let r
-  try { r = await fetch(url) } catch { throw new Error('אין חיבור ל-chess.com. המשחקים השמורים עדיין זמינים.') }
+  // no-cache: always ask whether something newer exists; a finished game must not hide behind a stale copy.
+  try { r = await fetch(url, { cache: 'no-cache' }) } catch { throw new Error('אין חיבור ל-chess.com. המשחקים השמורים עדיין זמינים.') }
   if (r.status === 404) throw new Error('שם המשתמש לא נמצא ב-chess.com.')
   if (r.status === 429) throw new Error('chess.com מבקש להמתין. כדאי לנסות שוב בעוד דקה.')
   if (!r.ok) throw new Error(`chess.com החזיר שגיאה (${r.status}).`)
@@ -27,6 +28,14 @@ function trim(g, user) {
   }
 }
 
+const usable = (games, user) => games.filter(g => g.rules === 'chess' && g.pgn && / 1\. |\n1\. /.test(g.pgn)).map(g => trim(g, user))
+
+/** This month's games in a single request, for spotting a game that has just ended. */
+export async function fetchRecent(user) {
+  const r = await fetch(`${API}${encodeURIComponent(user)}/games/${new Date().toISOString().slice(0, 7).replace('-', '/')}`, { cache: 'no-cache' })
+  return r.ok ? usable((await r.json()).games, user) : []
+}
+
 /** Newest finished standard games, walking back through the monthly archives one request at a time. */
 export async function fetchGames(username, want = 50) {
   const user = username.trim().toLowerCase()
@@ -34,7 +43,7 @@ export async function fetchGames(username, want = 50) {
   const out = []
   for (const url of archives.reverse()) {
     const { games } = await getJson(url)
-    out.push(...games.filter(g => g.rules === 'chess' && g.pgn && / 1\. |\n1\. /.test(g.pgn)).map(g => trim(g, user)))
+    out.push(...usable(games, user))
     if (out.length >= want) break
   }
   return out.sort((a, b) => b.end - a.end).slice(0, want)

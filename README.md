@@ -9,6 +9,8 @@
 - `tools/build-book.mjs` – בניית ספר הפתיחות מ-[lichess-org/chess-openings](https://github.com/lichess-org/chess-openings) (CC0)
 - `tools/fit.mjs` – כיול נוסחת הדיוק מול ציונים שפורסמו ב-chess.com
 
+משחק חדש מזוהה בכל חזרה לאפליקציה ומקבל קודם סקירה מהירה (`QUICK`), שמוחלפת ברקע בניתוח המלא.
+
 אחרי שינוי בסיווג או בהסברים יש להעלות את `REVIEW_VERSION` ב-`app/js/engine.js`, כדי שמשחקים ינותחו מחדש.
 
 רכיבים: [Stockfish.js 19](https://github.com/nmrugg/stockfish.js) (GPL-3.0), chess.js (BSD-2-Clause), cm-chessboard (MIT). רישיונות המקור נמצאים ב-`app/vendor/`.
